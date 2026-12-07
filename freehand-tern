@@ -1,0 +1,873 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tern-sdk @ https://github.com/stencil-hq/tern-sdk/archive/ee7f1fd6c7f55243327909ac8ad8fbbe02f22fab.tar.gz#subdirectory=python"]
+# ///
+import argparse
+import os
+import shutil
+import sys
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from time import monotonic
+
+import tern_sdk as tern
+from tern_sdk import ui
+
+from acp import Acp, AcpError, obj, text
+from clipboard import BYTES_LIMIT, IMAGE_LIMIT, PASTE_OFF, PASTE_ON, Clipboard, Paste, decode, image_mime
+from composer import STYLE, Image, compose, model_chip, previews
+from draft import Draft
+from model_picker import ModelPicker, SessionPicker
+
+
+@dataclass
+class Entry:
+    key: str
+    kind: str
+    body: str = ""
+    title: str = ""
+    command: str = ""
+    status: str = ""
+    images: list[str] = field(default_factory=list)
+
+    def node(self, *, expanded: bool = False) -> tern.Node:
+        if self.kind == "tool":
+            props = {"key": self.key, "name": "bash" if self.command else "tool", "title": self.title,
+                     "status": self.status, "collapsible": True, "collapsed": not expanded, "preview": {"tail": 3}}
+            if self.command:
+                props.update(target=self.command, targetKind="command")
+            return ui.node("tool", props, [ui.code(self.body, lang="text")] if self.body else [])
+        if self.kind == "thought":
+            return ui.col(ui.section(ui.md(self.body), head="Thinking", collapsible=True, collapsed=True,
+                                     props={"chatPart": "thought"}), key=self.key, props={"chatPart": "reply"})
+        if self.kind == "note":
+            return ui.text(self.body, key=self.key, tone="muted", props={"chatPart": "note"})
+        children = [ui.md(self.body)] if self.body else []
+        if self.images:
+            children.append(previews(self.images))
+        props = {"chatPart": self.kind}
+        if self.kind == "prompt":
+            return ui.message(*children, side="end", key=self.key, props=props)
+        return ui.col(*children, gap="none", key=self.key, props=props)
+
+
+MESSAGE_KINDS = {"user_message_chunk": "prompt", "agent_message_chunk": "reply", "agent_thought_chunk": "thought"}
+TOOL_STATES = {"pending": "pending", "in_progress": "running", "completed": "done", "failed": "error"}
+STOP_NOTES = {"cancelled": "Stopped", "refusal": "Provider stopped the response", "max_tokens": "Context limit reached",
+              "max_turn_requests": "Turn limit reached"}
+EDITOR = "dock.composer.line.draft"
+PICKER = "layer.models"
+SESSION_PICKER = "layer.sessions"
+OPTIONS = "_freehand_tern/"
+
+
+@dataclass
+class Outgoing:
+    draft: str
+    images: dict[str, Image] = field(default_factory=dict)
+    mode: str = "steer"
+
+    def blocks(self) -> list[dict[str, str]]:
+        blocks = [{"type": "text", "text": self.draft.rstrip()}] if self.draft.strip() else []
+        blocks.extend(image.prompt() for image in self.images.values())
+        return blocks
+
+
+NATIVE_COMMANDS = {"/fast", "/exit", "/quit", "/help", "/model", "/resume", "/skills", "/skill", "/switch", "/tui"}
+TAB_IDLE, TAB_WORKING = b"\x1b]9;4;0\x07", b"\x1b]9;4;3\x07"
+NATIVE_KEYS = (
+    ("/fast [on|off]", "toggle GPT priority processing for this session"),
+    ("? (empty composer)", "show shortcuts"),
+    ("/", "open the command menu; keep typing to filter"),
+    ("Up / Down (command menu)", "browse slash commands"),
+    ("Tab / Return on a highlighted command", "fill in the command"),
+    ("Esc", "dismiss the menu or stop the active turn"),
+    ("Return", "send the draft or steer the active turn"),
+    ("Option+Left / Option+Right", "move by word"),
+    ("Option+Up / Option+Down", "move to the start or end of a line; repeat to move across lines"),
+    ("Option+Backspace / Option+Delete", "delete the previous or next word"),
+    ("Command+Backspace", "delete to the start of the line"),
+    ("Ctrl+W / Ctrl+U / Ctrl+K", "delete a word backward, to the line start, or to the line end"),
+    ("Option+P", "open the model picker"),
+    ("Option+Q / Ctrl+Q", "queue a separate turn"),
+    ("Up (empty composer)", "take back the last undelivered follow-up"),
+    ("Shift+Tab", "change thinking effort"),
+    ("Command+Z / Ctrl+Z", "undo the last draft edit"),
+    ("Ctrl+O", "toggle tool details"),
+    ("Ctrl+C / Ctrl+D", "interrupt or quit"),
+)
+
+
+class Chat:
+    def __init__(self, agent: Acp, root: Path, resume: str | None, terminal: tern.Session) -> None:
+        self.agent, self.root, self.id = agent, root, resume
+        self.terminal = terminal
+        self.clipboard = Clipboard(terminal)
+        self.images: dict[str, Image] = {}
+        self.image_count = 0
+        self.accepts_images = False
+        self.model = self.effort = self.effort_label = ""
+        self.can_cycle_effort = False
+        self.fast_supported = self.fast_enabled = False
+        self.picker: ModelPicker | None = None
+        self.resume_target: tuple[str, Path] | None = None
+        self.resume_updates: list[dict[str, object]] = []
+        self.commands: set[str] = set()
+        self.prompt_commands: set[str] = set()
+        self.menu_prefix = ""
+        self.menu_index: int | None = None
+        self.menu_dismissed = False
+        self.aliases: dict[str, str] = {}
+        self.follow_ups = False
+        self.queued: dict[str, Outgoing] = {}
+        self.submitting: dict[int, Outgoing] = {}
+        self.actions: set[int] = set()
+        self.tui_command: str | None = None
+        self.outgoing: Outgoing | None = None
+        self.last_escape = self.last_interrupt = self.last_eof = float("-inf")
+        self.tools_expanded = False
+        self.paste_notice = ""
+        self.entries: list[Entry] = []
+        self.tools: dict[str, Entry] = {}
+        self.draft = Draft()
+        self.undo: deque[tuple[str, int]] = deque(maxlen=100)
+        self.pending: tuple[int, str] | None = None
+        self.ready = self.stopping = self.offline = False
+        self.error = ""
+        self.stream: Entry | None = None
+        self.request("initialize", protocolVersion=1, clientCapabilities={})
+
+    @property
+    def busy(self) -> bool:
+        return self.pending is not None and self.pending[1] == "session/prompt"
+
+    @property
+    def can_send(self) -> bool:
+        return self.ready and self.pending is None and self.clipboard.transfer is None
+
+    @property
+    def can_submit(self) -> bool:
+        return self.can_send or (self.busy and self.follow_ups and not self.stopping and self.clipboard.transfer is None)
+
+    def request(self, method: str, **params: object) -> None:
+        self.pending = (self.agent.request(method, **params), method)
+
+    def add(self, kind: str, body: str = "") -> Entry:
+        entry = Entry(f"entry-{len(self.entries)}", kind, body)
+        self.entries.append(entry)
+        return entry
+
+    def clear_draft(self) -> None:
+        if self.draft.text:
+            self.undo.append((self.draft.text, self.draft.caret))
+        self.draft = Draft()
+
+    def command_menu(self) -> list[str]:
+        prefix = self.draft.text
+        if prefix != self.menu_prefix:
+            self.menu_prefix = prefix
+            self.menu_index = None
+            self.menu_dismissed = False
+        if self.menu_dismissed or not prefix.startswith("/") or any(c.isspace() for c in prefix):
+            return []
+        return sorted(name for name in NATIVE_COMMANDS | self.commands | self.aliases.keys() | self.prompt_commands
+                      if name.startswith(prefix))
+
+    def complete_command(self, name: str) -> None:
+        self.undo.append((self.draft.text, self.draft.caret))
+        self.draft = Draft(name + " ", len(name) + 1)
+        self.command_menu()
+
+    def submit_from_editor(self, draft: str | None = None) -> bool:
+        if draft is None or draft == self.draft.text:
+            menu = self.command_menu()
+            if menu and self.menu_index is not None:
+                self.complete_command(menu[self.menu_index % len(menu)])
+                return False
+            if menu and self.draft.text not in menu:
+                self.complete_command(menu[0])
+                return False
+        return self.submit(draft)
+
+    def submit(self, draft: str | None = None, *, mode: str = "steer") -> bool:
+        raw = (self.draft.text if draft is None else draft).rstrip()
+        prompt = raw.strip()
+        images = dict(self.images) if draft is None else {}
+        if raw == "?":
+            if draft is None:
+                self.clear_draft()
+            self.show_help()
+            return False
+        parts = prompt.split(maxsplit=1)
+        command = parts[0] if parts and not raw[:1].isspace() else ""
+        if prompt in ("/exit", "/quit") or command == "/quit":
+            return True  # Closing the ACP connection also cancels any active turn.
+        command = self.aliases.get(command, command)
+        if command in ("/switch", "/model", "/resume", "/skills", "/help", "/fast", "/tui") or command in self.commands or command.startswith("!"):
+            if mode == "queue":
+                self.error = "Slash and shell commands run with Return, not Option+Q."
+                return False
+            if not self.can_send or not self.id:
+                if self.busy and command == "/help":
+                    self.show_help()
+                else:
+                    self.error = f"{command} runs once the model is done; it is still in the composer."
+                return False
+            if command == "/resume":
+                if draft is None:
+                    self.clear_draft()
+                self.open_resume(parts[1] if len(parts) == 2 else "")
+                return False
+            if command == "/tui" or (command not in ("/switch", "/model", "/resume", "/skills", "/help", "/fast")):
+                self.tui_command = "" if command == "/tui" else command + (" " + parts[1] if len(parts) > 1 else "")
+                return True
+            if command == "/fast":
+                arg = parts[1] if len(parts) == 2 else ""
+                if arg not in ("", "on", "off"):
+                    self.error = "Use /fast, /fast on, or /fast off."
+                    return False
+                if not self.fast_supported:
+                    self.error = "Fast mode requires a GPT model using OpenAI Responses."
+                    return False
+                if draft is None:
+                    self.clear_draft()
+                self.error = ""
+                self.request(OPTIONS + "set_fast", sessionId=self.id,
+                             enabled=(arg == "on") if arg else not self.fast_enabled)
+                return False
+            if draft is None:
+                self.clear_draft()
+            self.error = ""
+            if command == "/help":
+                self.show_help()
+            elif command == "/skills":
+                self.request(OPTIONS + "skills", sessionId=self.id)
+            elif len(parts) == 2:
+                self.set_model(parts[1])
+            else:
+                self.open_picker()
+            return False
+        if not (self.can_submit and self.id and (prompt or images)):
+            return False
+        outgoing = Outgoing(raw, images, mode)
+        if self.busy:
+            if mode == "steer" and images:
+                self.error = "Images go with a separate turn. Use Option+Q to queue this message."
+                return False
+            rid = self.agent.request(OPTIONS + "follow_up", sessionId=self.id, mode=mode, prompt=outgoing.blocks())
+            self.submitting[rid] = outgoing
+        else:
+            self.request("session/prompt", sessionId=self.id, prompt=outgoing.blocks())
+            self.outgoing = outgoing
+            self.record_prompt(outgoing)
+        self.error = self.paste_notice = ""
+        if draft is None:
+            self.clear_draft()
+            self.images.clear()
+        return False
+
+    def record_prompt(self, outgoing: Outgoing) -> None:
+        self.stream = None
+        self.add("prompt", outgoing.draft.strip()).images = [image.blob for image in outgoing.images.values()]
+
+    def restore(self, *messages: Outgoing) -> None:
+        drafts = [message.draft for message in messages if message.draft]
+        if drafts:
+            if self.draft.text:
+                drafts.append(self.draft.text)
+            restored = "\n\n".join(drafts)
+            self.clear_draft()
+            self.draft = Draft(restored, len(restored))
+        for message in messages:
+            self.images.update(message.images)
+
+    def take_back(self) -> None:
+        if self.id and self.queued:
+            queue_id = next(reversed(self.queued))
+            self.actions.add(self.agent.request(OPTIONS + "unqueue", sessionId=self.id, queueId=queue_id))
+
+    def show_help(self) -> None:
+        if self.id and self.commands and not self.offline:
+            self.actions.add(self.agent.request(OPTIONS + "help", sessionId=self.id))
+        else:
+            self.add("reply", self.native_shortcuts())
+
+    @staticmethod
+    def native_shortcuts() -> str:
+        return "### Tern shortcuts\n\n" + "\n".join(f"- `{key}` — {about}" for key, about in NATIVE_KEYS)
+
+    def stop(self) -> None:
+        if self.busy and not self.stopping:
+            self.agent.notify("session/cancel", sessionId=self.id)
+            self.stopping = True
+
+    @property
+    def picker_id(self) -> str:
+        return SESSION_PICKER if isinstance(self.picker, SessionPicker) else PICKER
+
+    def open_resume(self, query: str = "") -> None:
+        if self.can_send and self.id:
+            self.error = ""
+            self.picker = SessionPicker(query=query)
+            self.request(OPTIONS + "sessions", sessionId=self.id)
+        else:
+            self.error = "Resume is available once the current request finishes."
+
+    def choose_picker(self) -> None:
+        if not isinstance(self.picker, SessionPicker):
+            self.choose_model()
+        elif self.can_send and self.picker.selected in self.picker.shown:
+            sid = self.picker.selected
+            cwd = Path(self.picker.sessions[sid][1])
+            self.picker = None
+            self.resume_target = sid, cwd
+            self.resume_updates.clear()
+            self.request("session/load", sessionId=sid, cwd=str(cwd), mcpServers=[])
+
+    def receive(self, packet: dict[str, object]) -> bool:
+        if "method" in packet:
+            if "id" in packet:
+                self.agent.write(id=packet["id"], error={"code": -32601, "message": "Unsupported client request"})
+                return False
+            if packet["method"] == "session/update":
+                params = obj(packet.get("params"))
+                if self.resume_target and params.get("sessionId") == self.resume_target[0]:
+                    self.resume_updates.append(obj(params.get("update")))
+                elif params.get("sessionId") == self.id:
+                    return self.update(obj(params.get("update")))
+            return False
+        rid = packet.get("id")
+        if isinstance(rid, int) and (rid in self.actions or rid in self.submitting):
+            self.actions.discard(rid)
+            outgoing = self.submitting.pop(rid, None)
+            if "error" in packet:
+                if outgoing is not None:
+                    self.restore(outgoing)
+                self.error = text(obj(packet["error"]).get("message")) or "Freehand could not complete the request."
+            else:
+                self.show_help_result(obj(packet.get("result")))
+            return True
+        if self.pending is None or rid != self.pending[0]:
+            return False
+        _, method = self.pending
+        self.pending = None
+        self.response(method, packet)
+        return True
+
+    def response(self, method: str, packet: dict[str, object]) -> None:
+        result = obj(packet.get("result"))
+        if method == "session/prompt":
+            if self.queued:
+                self.restore(*self.queued.values())
+                self.queued.clear()
+                self.add("note", "Unsent follow-ups are back in the composer.")
+            if self.outgoing and "error" in packet and text(obj(packet["error"]).get("message")).startswith(
+                    ("No command ", "Skill not found", "Use /skill", "Authentication required")):
+                self.restore(self.outgoing)
+                if self.entries and self.entries[-1].kind == "prompt":
+                    self.entries.pop()
+            self.outgoing = None
+            self.stopping = False
+            self.stream = None
+            note = STOP_NOTES.get(text(result.get("stopReason")))
+            if note:
+                self.add("note", note)
+        if method == "session/load" and self.resume_target:
+            target, self.resume_target = self.resume_target, None
+            updates, self.resume_updates = self.resume_updates, []
+            if "error" not in packet:
+                self.id, self.root = target
+                self.entries.clear()
+                self.tools.clear()
+                self.stream = None
+                self.error = self.paste_notice = ""
+                for update in updates:
+                    self.update(update)
+        if method == OPTIONS + "sessions" and isinstance(self.picker, SessionPicker):
+            self.picker.load_sessions(result.get("sessions"))
+            if "error" in packet:
+                self.picker = None
+        if "error" in packet:
+            self.error = text(obj(packet["error"]).get("message")) or "Freehand could not complete the request."
+            if method == OPTIONS + "models" and self.picker:
+                self.picker.load([], self.model)
+        elif method == "initialize":
+            self.open_session(result)
+        elif method == OPTIONS + "models":
+            if self.picker:
+                self.picker.load(result.get("models"), self.model)
+        elif method in (OPTIONS + "set_model", OPTIONS + "cycle_effort", OPTIONS + "set_fast"):
+            self.update_settings(result)
+            if method == OPTIONS + "set_fast":
+                self.add("note", "GPT fast mode is on (priority processing)." if self.fast_enabled
+                         else "GPT fast mode is off.")
+        elif method == OPTIONS + "skills":
+            skills = result.get("skills")
+            rows = []
+            if isinstance(skills, list):
+                for item in skills:
+                    skill = obj(item)
+                    name = text(skill.get("name"))
+                    description = text(skill.get("description"))
+                    if name:
+                        rows.append(f"/skill {name}" + (f" — {description}" if description else ""))
+            self.add("note", "Available skills:\n" + "\n".join(rows) if rows else "No skills found for this session.")
+        elif method in ("session/new", "session/load"):
+            self.id = self.id or text(result.get("sessionId"))
+            self.update_settings(result)
+            self.stream = None
+            self.ready = bool(self.id)
+            if not self.ready:
+                self.error = "Freehand did not return a session ID."
+
+    def update_settings(self, result: dict[str, object]) -> None:
+        settings = obj(result.get("_freehandTern"))
+        self.model = text(settings.get("model"))
+        self.effort = text(settings.get("effort"))
+        self.effort_label = text(settings.get("effortLabel"))
+        levels = settings.get("efforts")
+        self.can_cycle_effort = isinstance(levels, list) and len(levels) > 1
+        self.fast_supported = settings.get("fastSupported") is True
+        self.fast_enabled = self.fast_supported and settings.get("fastEnabled") is True
+        commands = settings.get("commands")
+        if isinstance(commands, list):
+            self.commands = {item for item in commands if isinstance(item, str)}
+        prompt_commands = settings.get("promptCommands")
+        if isinstance(prompt_commands, list):
+            self.prompt_commands = {item for item in prompt_commands if isinstance(item, str)}
+        if "aliases" in settings:
+            self.aliases = {key: value for key, value in obj(settings.get("aliases")).items() if isinstance(value, str)}
+        self.follow_ups = settings.get("followUps") is True
+
+    def show_help_result(self, result: dict[str, object]) -> None:
+        groups, keys = result.get("groups"), result.get("keys")
+        if not isinstance(groups, list) or not isinstance(keys, list):
+            return
+        self.add("reply", "### Freehand commands\n\n" + "\n\n".join(
+            f"**{title}**\n" + "\n".join(f"- `{name}` — {about}" for name, about in commands.items())
+            for title, commands in groups) + "\n\n### Full Freehand TUI shortcuts\n\n"
+            + "\n".join(f"- `{key}` — {about}" for key, about in keys)
+            + "\n\n" + self.native_shortcuts())
+
+    def open_picker(self) -> None:
+        if self.ready and self.model and self.pending is None:
+            self.error = ""
+            self.picker = ModelPicker()
+            self.request(OPTIONS + "models", sessionId=self.id)
+
+    def choose_model(self, chosen: str = "") -> None:
+        picker = self.picker
+        if picker is None or picker.loading or self.pending is not None:
+            return
+        model = chosen or picker.selected or picker.query.strip()
+        if not model:
+            return
+        self.picker = None
+        self.set_model(model)
+
+    def set_model(self, model: str) -> None:
+        if model != self.model:
+            self.request(OPTIONS + "set_model", sessionId=self.id, modelId=model)
+
+    def cycle_effort(self) -> None:
+        if self.can_send and self.id and self.can_cycle_effort:
+            self.error = ""
+            self.request(OPTIONS + "cycle_effort", sessionId=self.id)
+
+    def open_session(self, result: dict[str, object]) -> None:
+        if result.get("protocolVersion") != 1:
+            self.error = "This wrapper requires Freehand ACP v1."
+            return
+        caps = obj(result.get("agentCapabilities"))
+        self.accepts_images = obj(caps.get("promptCapabilities")).get("image") is True
+        params: dict[str, object] = {"cwd": str(self.root), "mcpServers": []}
+        if self.id:
+            self.request("session/load", **params, sessionId=self.id)
+        else:
+            self.request("session/new", **params)
+
+    def update(self, update: dict[str, object]) -> bool:
+        kind = text(update.get("sessionUpdate"))
+        if kind == OPTIONS + "queued":
+            rid = update.get("requestId")
+            outgoing = self.submitting.pop(rid, None) if isinstance(rid, int) else None
+            if outgoing and (queue_id := text(update.get("queueId"))):
+                self.queued[queue_id] = outgoing
+                return True
+        if kind in (OPTIONS + "delivered", OPTIONS + "unqueued"):
+            if outgoing := self.queued.pop(text(update.get("queueId")), None):
+                if kind == OPTIONS + "delivered":
+                    self.record_prompt(outgoing)
+                else:
+                    self.restore(outgoing)
+                return True
+        if kind in MESSAGE_KINDS:
+            return self.update_message(MESSAGE_KINDS[kind], obj(update.get("content")))
+        if kind in ("tool_call", "tool_call_update"):
+            self.stream = None
+            return self.update_tool(kind, update)
+        return False
+
+    def update_message(self, role: str, part: dict[str, object]) -> bool:
+        image = part.get("type") == "image"
+        chunk = text(part.get("text")) if part.get("type") == "text" else ""
+        if not (image or chunk):
+            return False
+        if self.stream is None or self.stream.kind != role or (role == "prompt" and not image):
+            self.stream = self.add(role)
+        if image:
+            mime = text(part.get("mimeType"))
+            data = decode(text(part.get("data")))
+            if data and image_mime(data) == mime:
+                self.stream.images.append(self.terminal.blob(data, mime))
+            else:
+                self.stream.body += "\n\n[Image unavailable]"
+        else:
+            self.stream.body += chunk
+        return True
+
+    def update_tool(self, kind: str, update: dict[str, object]) -> bool:
+        tool_id = text(update.get("toolCallId"))
+        if not tool_id:
+            return False
+        entry = self.tools.get(tool_id)
+        if entry is None and kind == "tool_call":
+            entry = self.add("tool")
+            self.tools[tool_id] = entry
+            entry.title = text(update.get("title")) or "Tool"
+            entry.command = text(obj(update.get("rawInput")).get("command"))
+        if entry is None:
+            return False
+        entry.status = TOOL_STATES.get(text(update.get("status")), entry.status)
+        output = update.get("content")
+        if isinstance(output, list):
+            entry.body = "\n".join(text(obj(obj(item).get("content")).get("text")) for item in output)
+        return True
+
+    def paste(self, packet: str) -> None:
+        result = self.clipboard.packet(packet)
+        if isinstance(result, str):
+            self.paste_notice = result
+        elif result is not None:
+            self.accept_paste(result)
+
+    def accept_paste(self, paste: Paste) -> None:
+        self.paste_notice = ""
+        if paste.mime == "text/plain":
+            self.keyboard(tern.Key("paste", paste.data.decode("utf-8", "replace")))
+        elif not self.accepts_images:
+            self.paste_notice = "This Freehand session does not accept images."
+        elif len(self.images) >= IMAGE_LIMIT or sum(len(image.data) for image in self.images.values()) + len(paste.data) > BYTES_LIMIT:
+            self.paste_notice = "A prompt can include up to 8 images totaling 10 MB."
+        else:
+            self.image_count += 1
+            blob = self.terminal.blob(paste.data, paste.mime)
+            self.images[f"image-{self.image_count}"] = Image(paste.mime, paste.data, blob)
+
+    def keyboard(self, key: tern.Key) -> bool:
+        if key.name == "clipboard":
+            self.paste(key.text or "")
+            return False
+        if self.picker:
+            if key.name == "escape" or (key.ctrl and key.name in ("c", "d")):
+                self.picker = None
+            elif key.name == "enter":
+                self.choose_picker()
+            else:
+                self.picker.key(key)
+            return False
+        menu = self.command_menu()
+        if menu and not (key.ctrl or key.meta or key.shift):
+            if not key.alt and key.name in ("up", "down"):
+                step = -1 if key.name == "up" else 1
+                start = self.menu_index if self.menu_index is not None else (0 if step < 0 else -1)
+                self.menu_index = (start + step) % len(menu)
+                return False
+            if not key.alt and key.name == "tab":
+                self.complete_command(menu[(self.menu_index or 0) % len(menu)])
+                return False
+            if not key.alt and key.name == "escape":
+                self.menu_dismissed = True
+                self.menu_index = None
+                return False
+        if key.name == "tab" and key.shift and not (key.alt or key.ctrl or key.meta):
+            self.cycle_effort()
+            return False
+        if key.name == "z" and (key.ctrl or key.meta) and not (key.alt or key.shift):
+            self.undo_draft()
+            return False
+        if key.ctrl and not (key.alt or key.meta) and key.name == "q":
+            return self.submit(mode="queue")
+        if key.alt and not (key.ctrl or key.meta) and key.name in ("p", "q"):
+            if key.name == "q":
+                return self.submit(mode="queue")
+            self.open_picker()
+            return False
+        if key.ctrl and key.name == "l":
+            return False  # The next frame redraws the retained Tern view.
+        if key.ctrl and key.name == "o":
+            self.tools_expanded = not self.tools_expanded
+            return False
+        if key.name == "up" and not (key.alt or key.ctrl or key.meta or key.shift) and not self.draft.text and self.queued:
+            self.take_back()
+            return False
+        if (key.name == "?" or key.text == "?") and not self.draft.text and not (key.alt or key.ctrl or key.meta):
+            self.show_help()
+            return False
+        if key.name == "escape" or (key.ctrl and key.name == "c"):
+            if self.busy:
+                self.stop()
+            elif key.ctrl:
+                if self.draft.text:
+                    self.clear_draft()
+                elif monotonic() - self.last_interrupt < 1.5:
+                    return True
+                else:
+                    self.last_interrupt = monotonic()
+                    self.error = "Press Ctrl+C again to quit."
+            elif monotonic() - self.last_escape < 1.0:
+                self.last_escape = float("-inf")
+                self.error = ""
+                if self.draft.text:
+                    self.clear_draft()
+                elif self.can_send and self.id and self.commands:
+                    self.tui_command = "rewind"
+                    return True
+            else:
+                self.last_escape = monotonic()
+                self.error = "Esc again to clear the composer." if self.draft.text else "Esc again to rewind."
+            return False
+        if key.ctrl and key.name == "d":
+            if self.draft.text:
+                key = tern.Key("delete")
+            elif self.busy and monotonic() - self.last_eof > 3.0:
+                self.last_eof = monotonic()
+                self.error = "The model is working: Esc stops it; Ctrl+D again stops it and quits."
+                return False
+            else:
+                return True
+        if (key.name == "backspace" and not (key.alt or key.ctrl or key.meta)
+                and not self.draft.text and self.images):
+            self.images.pop(next(reversed(self.images)))
+            return False
+        if key.name == "enter" and not (key.shift or key.alt or key.ctrl):
+            if self.draft.text[:self.draft.caret].endswith("\\"):
+                self.undo.append((self.draft.text, self.draft.caret))
+                self.draft.replace(self.draft.caret - 1, self.draft.caret, "\n")
+                return False
+            return self.submit_from_editor()
+        old = self.draft.text, self.draft.caret
+        self.draft.key(key)
+        if self.draft.text != old[0]:
+            self.undo.append(old)
+        return False
+
+    def input(self, event: tern.InputItem, surface: tern.Surface) -> bool:
+        if isinstance(event, tern.Key):
+            return self.keyboard(event)
+        if isinstance(event, tern.ActionEvent):
+            return self.action(event)
+        if self.picker is not None and getattr(event, "id", None) == self.picker_id:
+            if isinstance(event, tern.SelectEvent) and event.item in self.picker.shown:
+                self.picker.selected = event.item
+            elif isinstance(event, tern.ActivateEvent) and event.item in self.picker.shown:
+                self.picker.selected = event.item
+                self.choose_picker()
+            return False
+        if getattr(event, "id", None) == EDITOR:
+            return self.edit(event, surface)
+        return False
+
+    def action(self, event: tern.ActionEvent) -> bool:
+        if event.id == self.picker_id:
+            if event.act == "choose":
+                self.choose_picker()
+            elif event.act == "close":
+                self.picker = None
+            elif event.act == "clear" and self.picker:
+                self.picker.query = ""
+                self.picker.selected = (next(iter(self.picker.shown), "") if isinstance(self.picker, SessionPicker)
+                                        else self.model)
+        elif event.act == "send":
+            return self.submit_from_editor()
+        elif event.act.startswith("complete:") and event.id and event.id.startswith("dock.composer.commands."):
+            name = event.act.removeprefix("complete:")
+            if name in self.command_menu():
+                if name == "/resume":
+                    self.complete_command(name)
+                    return self.submit()
+                self.complete_command(name)
+        elif event.act == "queue":
+            return self.submit(mode="queue")
+        elif event.act == "stop":
+            self.stop()
+        elif event.act == "models":
+            self.open_picker()
+        elif event.act == "remove" and event.id and event.id.startswith("dock.composer.images."):
+            self.images.pop(event.id.rsplit(".", 1)[1], None)
+        return False
+
+    def undo_draft(self) -> None:
+        if self.undo:
+            self.draft.text, self.draft.caret = self.undo.pop()
+
+    def edit(self, event: tern.InputItem, surface: tern.Surface) -> bool:
+        if self.picker and isinstance(event, tern.EditEvent):
+            if event.text:
+                self.picker.key(tern.Key("paste", event.text))
+            return False
+        if isinstance(event, tern.EditEvent):
+            old = self.draft.text, self.draft.caret
+            self.draft.native_edit(event)
+            if old[0] == "" and self.draft.text == "?":
+                self.draft = Draft()
+                self.show_help()
+            elif self.draft.text != old[0]:
+                self.undo.append(old)
+        elif isinstance(event, tern.UndoEvent):
+            self.undo_draft()
+        elif isinstance(event, tern.SendEvent) and event.text:
+            return self.submit_from_editor(event.text)
+        elif isinstance(event, tern.FocusEvent):
+            surface.focus(EDITOR)
+        return False
+
+    def view(self) -> dict[str, tern.Node]:
+        entries = [entry.node(expanded=self.tools_expanded) for entry in self.entries]
+        if not entries:
+            entries.append(ui.text("Freehand runs shell commands with your permissions, without asking.",
+                                   tone="muted", key="welcome", props={"chatPart": "note"}))
+        if self.error:
+            entries.append(ui.card(ui.text(self.error), head="Freehand", tone="error", key="error"))
+        if self.paste_notice:
+            entries.append(ui.text(self.paste_notice, tone="warning", key="paste-notice", props={"chatPart": "notice"}))
+        status = {"initialize": "Connecting", "session/new": "Connecting", "session/load": "Resuming",
+                  "session/prompt": "Working", OPTIONS + "set_model": "Changing model"}.get(
+                      self.pending[1], "") if self.pending else ""
+        chip = model_chip(self.model, self.effort, self.effort_label, enabled=bool(self.model and self.can_send),
+                          can_cycle_effort=self.can_cycle_effort, fast=self.fast_enabled)
+        waiting = [*(self.queued.values()), *(self.submitting.values())]
+        queue_labels = [("Queued" if item.mode == "queue" else "Steering", item.draft.split("\n", 1)[0] or "Image")
+                        for item in waiting]
+        dock = compose(self.draft.text, self.draft.cursor, model=chip, images=self.images, sendable=self.can_submit,
+                       busy=self.busy, stopping=self.stopping, status="Stopping" if self.stopping else status,
+                       queue=queue_labels, queueable=self.follow_ups and self.can_submit,
+                       commands=self.command_menu(), selected_command=self.menu_index)
+        regions = {"main": ui.col(*entries, gap="none"), "dock": dock}
+        if self.picker:
+            regions["layer"] = ui.col(self.picker.view(self.model, self.effort_label))
+        return regions
+
+    def run(self, terminal: tern.Session, surface: tern.Surface) -> None:
+        terminal.write(TAB_IDLE)
+        self.tab_working = False
+        try:
+            self.run_surface(terminal, surface)
+        finally:
+            if self.tab_working:
+                terminal.write(TAB_IDLE)
+
+    def sync_tab_activity(self, terminal: tern.Session) -> None:
+        if self.busy != self.tab_working:
+            terminal.write(TAB_WORKING if self.busy else TAB_IDLE)
+            self.tab_working = self.busy
+
+    def run_surface(self, terminal: tern.Session, surface: tern.Surface) -> None:
+        surface.stylesheet("composer", STYLE)
+        surface.render(self.view())
+        surface.focus(EDITOR)
+        while True:
+            event = terminal.poll(0.05 if self.pending else 0.2)
+            try:
+                if event is not None and self.input(event, surface):
+                    return
+                self.sync_tab_activity(terminal)
+                changed = self.drain() if not self.offline else False
+                if notice := self.clipboard.expire():
+                    self.paste_notice = notice
+                    changed = True
+            except AcpError as exc:
+                self.restore(*self.queued.values(), *self.submitting.values())
+                self.queued.clear()
+                self.submitting.clear()
+                self.actions.clear()
+                self.error = str(exc)
+                self.pending = None
+                self.ready = self.stopping = False
+                self.offline = changed = True
+            self.sync_tab_activity(terminal)
+            if changed or isinstance(event, (tern.Key, tern.ActionEvent, tern.EditEvent, tern.UndoEvent, tern.SendEvent,
+                                             tern.SelectEvent, tern.ActivateEvent)):
+                surface.render(self.view())
+
+    def drain(self) -> bool:
+        changed = False
+        for _ in range(128):
+            packet = self.agent.take()
+            if packet is None:
+                break
+            changed = self.receive(packet) or changed
+        return changed
+
+
+def agent_command(executable: str) -> list[str]:
+    with open(executable, "rb") as launcher:
+        shebang = launcher.readline(1024).decode("utf-8", "replace").strip()
+    interpreter = shebang.removeprefix("#!")
+    if shebang.startswith("#!/") and Path(interpreter).name.startswith("python") and os.access(interpreter, os.X_OK):
+        return [interpreter, str(Path(__file__).resolve().with_name("freehand_options.py"))]
+    return [executable, "acp"]
+
+
+def enter_tui(executable: str, resume: str | None, command: str = "") -> None:
+    launcher = agent_command(executable)
+    if launcher[0] == executable:
+        if command:
+            raise AcpError("This Freehand launcher cannot open the TUI with a command. Run /tui first.")
+        os.execv(executable, [executable, *(["--resume", resume] if resume else [])])
+    path = Path(__file__).resolve()
+    argv = [launcher[0], str(path.with_name("tui_bridge.py")), "--wrapper", str(path),
+            "--wrapper-python", sys.executable, "--freehand", executable]
+    if resume:
+        argv.extend(["--resume", resume])
+    if command:
+        argv.append("--initial=" + command)
+    os.execv(argv[0], argv)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run Microsoft Freehand as a native Tern chat.")
+    parser.add_argument("--tui", action="store_true", help="Use the full Freehand TUI in this pane.")
+    parser.add_argument("--resume", metavar="ID", help="Load an exact ID from `freehand sessions` in this directory.")
+    parser.add_argument("--freehand", metavar="PATH", default=os.environ.get("FREEHAND_BIN", "freehand"),
+                        help="Path to the Freehand executable.")
+    args = parser.parse_args()
+    executable = shutil.which(args.freehand)
+    if executable is None:
+        parser.error("Freehand CLI not found. Set FREEHAND_BIN to its executable path.")
+    if args.tui:
+        enter_tui(executable, args.resume)
+    terminal = tern.connect(app="freehand", features=("edit", "undo", "send"))
+    if terminal is None:
+        enter_tui(executable, args.resume)
+    with terminal, terminal.open(title="Freehand", role="freehand.session", font="sans", chat=True) as surface:
+        agent = Acp(agent_command(executable))
+        try:
+            chat = Chat(agent, Path.cwd().resolve(), args.resume, terminal)
+            terminal.write(PASTE_ON)
+            chat.run(terminal, surface)
+        finally:
+            terminal.write(PASTE_OFF)
+            agent.close()
+    if chat.tui_command is not None:
+        enter_tui(executable, chat.id, chat.tui_command)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (AcpError, OSError) as exc:
+        raise SystemExit(f"Freehand: {exc}") from None
