@@ -89,6 +89,19 @@ class ChatTest(unittest.TestCase):
         self.chat.keyboard(tern.Key("?", "?"))
         self.assertEqual(self.chat.draft.text, "why?")
 
+    def test_thought_blocks_break_lines_but_deltas_join(self):
+        def thought(chunk):
+            self.chat.update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": chunk}})
+
+        thought("**Using ")
+        thought("split preview**")
+        boundary = {"sessionUpdate": "_freehand_tern/block_end"}
+        self.assertTrue(self.chat.update(boundary))
+        self.assertFalse(self.chat.update(boundary))
+        thought("**Preparing diff preview**")
+        self.assertEqual(self.chat.entries[-1].body, "**Using split preview**\n\n**Preparing diff preview**")
+        self.assertEqual(len(self.chat.entries), 1)
+
     def test_git_opens_for_session_root_and_refreshes_after_turn(self):
         self.chat.root = Path("/session/worktree")
         self.chat.pending = (3, "session/prompt")

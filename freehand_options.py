@@ -79,6 +79,22 @@ def expand_skill(ctl: control.Controller, prompt: object) -> object:
     return [{**block, "text": expanded}, *prompt[1:]]
 
 
+class Conversation(acp.Conversation):
+    def event(self, event: dict[str, object]) -> None:
+        if event.get("type") != "block_end":
+            super().event(event)
+        else:
+            with self.lock:
+                if self.active:
+                    self.update(sessionUpdate=OPTIONS + "block_end")
+
+    def text(self, kind: str, text: str) -> None:
+        super().text(kind, text)
+        if not self.active and kind == "agent_thought_chunk" and text:
+            # Replay delivers a complete saved thought, not a live delta.
+            self.update(sessionUpdate=OPTIONS + "block_end")
+
+
 class Server(acp.Server):
     def dispatch(self, method: str, params: dict[str, object], rid: object) -> dict[str, object]:
         if method in ("session/new", "session/load"):
@@ -171,5 +187,6 @@ class Server(acp.Server):
 
 
 if __name__ == "__main__":
+    acp.Conversation = Conversation
     acp.Server = Server
     raise SystemExit(acp.run())

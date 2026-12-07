@@ -13,6 +13,12 @@ STYLE = '''
 [data-role="omp.composer.model"] [data-role="freehand.model-name"] { min-width: 0; }
 [data-role="omp.composer.model"] .sf-effort { flex-shrink: 0; }
 [data-role="omp.composer.bar"], [data-role="omp.composer.bar"] [data-composer-part="extras"] { min-width: 0; }
+/* The native Reader glyph assumes a 32px circle. Center it in our larger hit target. */
+:is(.sf-chat-reader *)[data-role="omp.composer.bar"] > [data-role="omp.composer.stop"]::before {
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+}
 /* Tern folds the native composer roles; hide Freehand-only controls too. */
 .sf-folded [data-role="omp.composer.bar"] > [data-role="freehand.queue"],
 .sf-folded [data-role="omp.editor"] > :is([data-role="freehand.commands"], [data-role="omp.composer.attachments"]) {

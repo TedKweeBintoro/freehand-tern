@@ -8,7 +8,26 @@ from unittest.mock import Mock, patch
 
 from freehand import acp
 
-from freehand_options import OPTIONS, Server, settings
+from freehand_options import OPTIONS, Conversation, Server, settings
+
+
+class ConversationTest(unittest.TestCase):
+    def test_live_and_replayed_thought_boundaries(self):
+        ctl = SimpleNamespace(dir=Path("session"), listeners=[])
+        packets = []
+        conv = Conversation(ctl, Mock(), packets.append)
+        conv.active = True
+        ctl.listeners[0]({"type": "reasoning", "delta": "one"})
+        ctl.listeners[0]({"type": "reasoning", "delta": " two"})
+        ctl.listeners[0]({"type": "block_end"})
+        conv.active = False
+        with patch("freehand_options.control.history", return_value=[{"type": "thought", "text": "saved"}]):
+            conv.replay()
+        updates = [packet["params"]["update"] for packet in packets]
+        thought = "agent_thought_chunk"
+        boundary = OPTIONS + "block_end"
+        self.assertEqual([u["sessionUpdate"] for u in updates], [thought, thought, boundary, thought, boundary])
+        self.assertEqual([u["content"]["text"] for u in updates if "content" in u], ["one", " two", "saved"])
 
 
 class OptionsTest(unittest.TestCase):

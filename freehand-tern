@@ -532,6 +532,15 @@ class Chat:
                 else:
                     self.restore(outgoing)
                 return True
+        if kind == OPTIONS + "block_end":
+            if self.stream is not None and self.stream.kind == "thought":
+                # Only split at provider block boundaries, never between deltas.
+                body = self.stream.body
+                trailing = len(body) - len(body.rstrip("\n"))
+                if trailing < 2:
+                    self.stream.body += "\n" * (2 - trailing)
+                    return True
+            return False
         if kind in MESSAGE_KINDS:
             return self.update_message(MESSAGE_KINDS[kind], obj(update.get("content")))
         if kind in ("tool_call", "tool_call_update"):
