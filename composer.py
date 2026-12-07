@@ -7,24 +7,24 @@ from tern_sdk import ui
 
 
 STYLE = '''
-[data-role="freehand.action"], [data-role="freehand.model"] { min-height: 40px; flex-shrink: 0; }
-[data-role="freehand.action"] { min-width: 40px; }
-[data-role="freehand.model"] { flex-shrink: 1; min-width: 0; }
-[data-role="freehand.model"] [data-role="freehand.model-name"] { min-width: 0; }
-[data-role="freehand.model"] .sf-effort { flex-shrink: 0; }
-[data-role="freehand.bar"], [data-role="freehand.bar"] [data-composer-part="extras"] { min-width: 0; }
-/* Leave the folded bar to Tern's draft caption. */
-.sf-folded [data-role="freehand.bar"] > :is([data-role="freehand.model"], [data-role="freehand.action"]),
+:is([data-role="freehand.queue"], [data-role="omp.composer.send"], [data-role="omp.composer.stop"]), [data-role="omp.composer.model"] { min-height: 40px; flex-shrink: 0; }
+:is([data-role="freehand.queue"], [data-role="omp.composer.send"], [data-role="omp.composer.stop"]) { min-width: 40px; }
+[data-role="omp.composer.model"] { flex-shrink: 1; min-width: 0; }
+[data-role="omp.composer.model"] [data-role="freehand.model-name"] { min-width: 0; }
+[data-role="omp.composer.model"] .sf-effort { flex-shrink: 0; }
+[data-role="omp.composer.bar"], [data-role="omp.composer.bar"] [data-composer-part="extras"] { min-width: 0; }
+/* Tern folds the native composer roles; hide Freehand-only controls too. */
+.sf-folded [data-role="omp.composer.bar"] > [data-role="freehand.queue"],
 .sf-folded [data-role="omp.editor"] > :is([data-role="freehand.commands"], [data-role="omp.composer.attachments"]) {
     display: none;
 }
 @media (max-width: 600px) {
-    [data-role="freehand.action"], [data-role="freehand.model"] { min-height: 44px; }
-    [data-role="freehand.action"] { min-width: 44px; }
+    :is([data-role="freehand.queue"], [data-role="omp.composer.send"], [data-role="omp.composer.stop"]), [data-role="omp.composer.model"] { min-height: 44px; }
+    :is([data-role="freehand.queue"], [data-role="omp.composer.send"], [data-role="omp.composer.stop"]) { min-width: 44px; }
     .sf-picker .pk-btn { min-height: 44px; }
 }
 @media (max-width: 420px) {
-    [data-role="freehand.bar"] .sf-place { display: none; }
+    [data-role="omp.composer.bar"] .sf-place { display: none; }
 }
 '''
 
@@ -63,7 +63,7 @@ def model_chip(model: str, effort: str, label: str, enabled: bool, *, can_cycle_
                   ui.text(label, tone="muted", wrap="none") if label else None,
                   ui.text("Fast", tone="muted", wrap="none") if fast else None,
                   ui.node("icon", {"name": "chev", "size": 12}) if enabled else None,
-                  align="center", gap="sm", key="model", role="freehand.model", title=title,
+                  align="center", gap="sm", key="model", role="omp.composer.model", title=title,
                   props={"composerPart": "model", "aria": title, "disabled": not enabled,
                          "actions": {"click": "models"} if enabled else None})
 
@@ -74,18 +74,18 @@ def compose(draft: str, cursor: int, *, model: tern.Node, images: dict[str, Imag
             commands: tuple[str, ...] | list[str] = (), selected_command: int | None = None) -> tern.Node:
     if busy:
         action = ui.button("", icon="square", variant="quiet", tone="error", actions={"click": "stop"},
-                           disabled=stopping, title="Stop (Esc)", role="freehand.action", key="action",
+                           disabled=stopping, title="Stop (Esc)", role="omp.composer.stop", key="action",
                            props={"aria": "Stop"})
     else:
         action = ui.button("", icon="arrow-up", variant="primary", actions={"click": "send"},
                            disabled=not (sendable and (draft.strip() or images)), title="Send (Return)",
-                           role="freehand.action", key="action", props={"aria": "Send"})
+                           role="omp.composer.send", key="action", props={"aria": "Send"})
     tray = ui.row(*(img.attachment(key) for key, img in images.items()), role="omp.composer.attachments", key="images",
                   wrap=True, gap="sm", props={"composerPart": "attachments"}) if images else None
     editor = ui.editor(draft, cursor=cursor, placeholder="Ask Freehand", max_lines=6, sendable=sendable, grow=1,
                        key="draft", props={"aria": "Message to Freehand"})
     queue_button = ui.button("Queue", variant="quiet", title="Queue a separate turn (Option+Q or Ctrl+Q)",
-                             actions={"click": "queue"}, role="freehand.action", key="queue-action") if (
+                             actions={"click": "queue"}, role="freehand.queue", key="queue-action") if (
                                  busy and queueable and (draft.strip() or images)) else None
     waiting = list(queue)
     menu = None
@@ -106,8 +106,8 @@ def compose(draft: str, cursor: int, *, model: tern.Node, images: dict[str, Imag
                ui.text("Up on an empty draft takes back the last follow-up", tone="muted", key="hint"),
                key="queue", gap="none") if waiting else None,
         ui.col(menu, tray, ui.row(editor, key="line", role="omp.composer.line", align="start", gap="sm"),
-               ui.row(model, ui.row(grow=1, key="spacer", props={"composerPart": "extras"}), queue_button, action,
-                      key="bar", role="freehand.bar", align="center", gap="sm", props={"composerPart": "bar"}),
+               ui.row(model, ui.row(grow=1, key="spacer", role="omp.composer.extras", props={"composerPart": "extras"}), queue_button, action,
+                      key="bar", role="omp.composer.bar", align="center", gap="sm", props={"composerPart": "bar"}),
                key="composer", role="omp.editor", tone="pending" if busy else None,
                gap="none", props={"composerPart": "composer", "markdown": True}),
         gap="none",
