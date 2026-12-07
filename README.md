@@ -1,6 +1,38 @@
 # Freehand in Tern
 
-This wrapper runs the Microsoft Freehand agent in a native Tern chat. Install [Tern](https://github.com/stencil-hq/tern-sdk), [uv](https://docs.astral.sh/uv/), and [Freehand](https://github.com/microsoft/FreeHand) first. With `uv` and `freehand` on your PATH, run `./freehand-tern` from this checkout in a Tern pane. Enter commands in the composer and press Return.
+Run the Microsoft Freehand coding agent in a native [Tern](https://stencil.so/tern) chat.
+
+## Install
+
+1. Install the **Tern desktop app** on macOS and install [uv](https://docs.astral.sh/uv/getting-started/installation/). If you use Homebrew, run `brew install uv`.
+2. Install the [Freehand CLI](https://github.com/microsoft/FreeHand) and sign in if you haven't already:
+
+   ```sh
+   uv tool install freehand-ai
+   freehand login
+   ```
+
+   If `freehand` isn't found after installation, run `uv tool update-shell` and open a new pane. Run `freehand login --help` to see sign-in options for other providers.
+3. Clone this repository:
+
+   ```sh
+   git clone https://github.com/TedKweeBintoro/freehand-tern.git "$HOME/freehand-tern"
+   ```
+
+4. In a **Tern pane**, change to the project you want Freehand to work on, then launch the wrapper:
+
+   ```sh
+   cd /path/to/your/project
+   "$HOME/freehand-tern/freehand-tern"
+   ```
+
+   The wrapper uses the directory you launch it from as the session's working directory. On first launch, uv sets up Python 3.11 or newer and installs the pinned Tern SDK automatically. Outside Tern, the wrapper opens the regular Freehand terminal UI instead.
+
+To update the wrapper, run `git -C "$HOME/freehand-tern" pull --ff-only`, then relaunch it.
+
+## Usage
+
+Type a message in the composer and press Return.
 
 | Command or shortcut | What it does |
 | --- | --- |
@@ -10,7 +42,6 @@ This wrapper runs the Microsoft Freehand agent in a native Tern chat. Install [T
 | `/switch` or Option+P | Open the model picker. `/switch <model-id>` switches directly. |
 | `/resume` | Find and reopen a saved session without leaving Tern. |
 | `/git` | Review the current checkout: branch, upstream, changed files, and diffs. |
-
 | `/fast`, `/fast on`, `/fast off` | Toggle OpenAI priority processing for GPT in this session. Requires provider support and may cost more. |
 | `/skills` | List skills. Use `/skill <name> [instructions]` or `/<name> [instructions]` to invoke one. |
 | `/` | Open the command menu. Keep typing to filter it. |
