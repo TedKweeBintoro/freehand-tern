@@ -2,7 +2,7 @@ import runpy
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import tern_sdk as tern
 from tern_sdk.wire import decode_event
@@ -88,6 +88,24 @@ class ChatTest(unittest.TestCase):
         self.chat.draft = Draft("why", 3)
         self.chat.keyboard(tern.Key("?", "?"))
         self.assertEqual(self.chat.draft.text, "why?")
+
+    def test_git_opens_for_session_root_and_refreshes_after_turn(self):
+        self.chat.root = Path("/session/worktree")
+        self.chat.pending = (3, "session/prompt")
+        self.chat.draft = Draft("/git", 4)
+        self.assertIn("/git", self.chat.command_menu())
+        with patch("git_panel.WORKER") as worker:
+            self.assertFalse(self.chat.keyboard(tern.Key("enter")))
+            worker.submit.assert_called_once()
+            self.assertEqual(worker.submit.call_args.args[1], self.chat.root)
+            self.assertEqual(self.chat.draft.text, "")
+            self.assertEqual(self.chat.picker_id, "layer.git")
+            self.assertIn("Git review", repr(self.chat.view()["layer"]))
+            self.chat.receive({"id": 3, "result": {}})
+            self.assertEqual(worker.submit.call_count, 2)
+            self.chat.keyboard(tern.Key("escape"))
+            self.assertNotIn("layer", self.chat.view())
+        self.agent.request.assert_not_called()
 
     def test_switch_opens_existing_picker_without_sending_prompt(self):
         self.chat.draft = Draft("/switch", 7)

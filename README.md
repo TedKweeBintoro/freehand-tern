@@ -9,6 +9,7 @@ This wrapper runs the Microsoft Freehand agent in a native Tern chat. Install [T
 | Up on an empty composer | Take back the last undelivered follow-up. Stopping a turn returns unsent follow-ups to the composer. |
 | `/switch` or Option+P | Open the model picker. `/switch <model-id>` switches directly. |
 | `/resume` | Find and reopen a saved session without leaving Tern. |
+| `/git` | Review the current checkout: branch, upstream, changed files, and diffs. |
 
 | `/fast`, `/fast on`, `/fast off` | Toggle OpenAI priority processing for GPT in this session. Requires provider support and may cost more. |
 | `/skills` | List skills. Use `/skill <name> [instructions]` or `/<name> [instructions]` to invoke one. |
@@ -24,6 +25,10 @@ This wrapper runs the Microsoft Freehand agent in a native Tern chat. Install [T
 | Ctrl+W / Ctrl+U / Ctrl+K | Delete backward by word / to the start of the line / to the end of the line. |
 
 If Option types characters instead of sending an Alt chord, set **Settings → Keyboard → Modifiers → Option as Alt** in Tern, or use Ctrl+Q or the **Queue** button.
+
+## Git review
+
+In native chat, type `/git` to inspect the checkout containing the session’s working directory. Type to filter files, then select a change and press Return (or click **Inspect diff**). A partially staged file appears under both **Staged** and **Unstaged**, with a separate diff for each. Untracked files are previewed as additions. The panel reads cached upstream information without fetching, refreshes when an active turn ends, and has a **Refresh** button for changes made elsewhere. It never stages, commits, or pushes. Press Esc to return to the draft.
 
 ## Full Freehand TUI
 

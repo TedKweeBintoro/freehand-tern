@@ -19,6 +19,7 @@ from acp import Acp, AcpError, obj, text
 from clipboard import BYTES_LIMIT, IMAGE_LIMIT, PASTE_OFF, PASTE_ON, Clipboard, Paste, decode, image_mime
 from composer import STYLE, Image, compose, model_chip, previews
 from draft import Draft
+from git_panel import GitPanel
 from model_picker import ModelPicker, SessionPicker
 
 
@@ -60,6 +61,7 @@ STOP_NOTES = {"cancelled": "Stopped", "refusal": "Provider stopped the response"
 EDITOR = "dock.composer.line.draft"
 PICKER = "layer.models"
 SESSION_PICKER = "layer.sessions"
+GIT_PICKER = "layer.git"
 OPTIONS = "_freehand_tern/"
 
 
@@ -75,10 +77,11 @@ class Outgoing:
         return blocks
 
 
-NATIVE_COMMANDS = {"/fast", "/exit", "/quit", "/help", "/model", "/resume", "/skills", "/skill", "/switch", "/tui"}
+NATIVE_COMMANDS = {"/fast", "/exit", "/git", "/quit", "/help", "/model", "/resume", "/skills", "/skill", "/switch", "/tui"}
 TAB_IDLE, TAB_WORKING = b"\x1b]9;4;0\x07", b"\x1b]9;4;3\x07"
 NATIVE_KEYS = (
     ("/fast [on|off]", "toggle GPT priority processing for this session"),
+    ("/git", "review the session checkout and inspect diffs without changing Git state"),
     ("? (empty composer)", "show shortcuts"),
     ("/", "open the command menu; keep typing to filter"),
     ("Up / Down (command menu)", "browse slash commands"),
@@ -204,7 +207,20 @@ class Chat:
         command = parts[0] if parts and not raw[:1].isspace() else ""
         if prompt in ("/exit", "/quit") or command == "/quit":
             return True  # Closing the ACP connection also cancels any active turn.
-        command = self.aliases.get(command, command)
+        if command != "/git":
+            command = self.aliases.get(command, command)
+        if command == "/git":
+            if mode == "queue" or len(parts) > 1:
+                self.error = "Use /git with Return to review the session checkout."
+            elif self.resume_target is not None:
+                self.error = "Git review is available once the session finishes loading."
+            else:
+                if draft is None:
+                    self.clear_draft()
+                self.error = ""
+                self.close_picker()
+                self.picker = GitPanel(self.root)
+            return False
         if command in ("/switch", "/model", "/resume", "/skills", "/help", "/fast", "/tui") or command in self.commands or command.startswith("!"):
             if mode == "queue":
                 self.error = "Slash and shell commands run with Return, not Option+Q."
@@ -305,18 +321,28 @@ class Chat:
 
     @property
     def picker_id(self) -> str:
+        if isinstance(self.picker, GitPanel):
+            return GIT_PICKER
         return SESSION_PICKER if isinstance(self.picker, SessionPicker) else PICKER
+
+    def close_picker(self) -> None:
+        if isinstance(self.picker, GitPanel):
+            self.picker.cancel()
+        self.picker = None
 
     def open_resume(self, query: str = "") -> None:
         if self.can_send and self.id:
             self.error = ""
+            self.close_picker()
             self.picker = SessionPicker(query=query)
             self.request(OPTIONS + "sessions", sessionId=self.id)
         else:
             self.error = "Resume is available once the current request finishes."
 
     def choose_picker(self) -> None:
-        if not isinstance(self.picker, SessionPicker):
+        if isinstance(self.picker, GitPanel):
+            self.picker.inspect()
+        elif not isinstance(self.picker, SessionPicker):
             self.choose_model()
         elif self.can_send and self.picker.selected in self.picker.shown:
             sid = self.picker.selected
@@ -359,6 +385,8 @@ class Chat:
     def response(self, method: str, packet: dict[str, object]) -> None:
         result = obj(packet.get("result"))
         if method == "session/prompt":
+            if isinstance(self.picker, GitPanel):
+                self.picker.refresh()
             if self.queued:
                 self.restore(*self.queued.values())
                 self.queued.clear()
@@ -391,12 +419,12 @@ class Chat:
                 self.picker = None
         if "error" in packet:
             self.error = text(obj(packet["error"]).get("message")) or "Freehand could not complete the request."
-            if method == OPTIONS + "models" and self.picker:
+            if method == OPTIONS + "models" and type(self.picker) is ModelPicker:
                 self.picker.load([], self.model)
         elif method == "initialize":
             self.open_session(result)
         elif method == OPTIONS + "models":
-            if self.picker:
+            if type(self.picker) is ModelPicker:
                 self.picker.load(result.get("models"), self.model)
         elif method in (OPTIONS + "set_model", OPTIONS + "cycle_effort", OPTIONS + "set_fast"):
             self.update_settings(result)
@@ -454,6 +482,7 @@ class Chat:
     def open_picker(self) -> None:
         if self.ready and self.model and self.pending is None:
             self.error = ""
+            self.close_picker()
             self.picker = ModelPicker()
             self.request(OPTIONS + "models", sessionId=self.id)
 
@@ -572,7 +601,7 @@ class Chat:
             return False
         if self.picker:
             if key.name == "escape" or (key.ctrl and key.name in ("c", "d")):
-                self.picker = None
+                self.close_picker()
             elif key.name == "enter":
                 self.choose_picker()
             else:
@@ -670,7 +699,9 @@ class Chat:
         if isinstance(event, tern.ActionEvent):
             return self.action(event)
         if self.picker is not None and getattr(event, "id", None) == self.picker_id:
-            if isinstance(event, tern.SelectEvent) and event.item in self.picker.shown:
+            if isinstance(event, tern.EditEvent) and isinstance(self.picker, GitPanel) and event.text:
+                self.picker.key(tern.Key("paste", event.text))
+            elif isinstance(event, tern.SelectEvent) and event.item in self.picker.shown:
                 self.picker.selected = event.item
             elif isinstance(event, tern.ActivateEvent) and event.item in self.picker.shown:
                 self.picker.selected = event.item
@@ -681,21 +712,25 @@ class Chat:
         return False
 
     def action(self, event: tern.ActionEvent) -> bool:
-        if event.id == self.picker_id:
+        if event.id == self.picker_id and self.picker is not None:
             if event.act == "choose":
                 self.choose_picker()
             elif event.act == "close":
-                self.picker = None
+                self.close_picker()
+            elif event.act == "refresh" and isinstance(self.picker, GitPanel):
+                self.picker.refresh()
             elif event.act == "clear" and self.picker:
                 self.picker.query = ""
-                self.picker.selected = (next(iter(self.picker.shown), "") if isinstance(self.picker, SessionPicker)
+                self.picker.selected = (next(iter(self.picker.shown), "") if isinstance(self.picker, (SessionPicker, GitPanel))
                                         else self.model)
+        elif isinstance(self.picker, GitPanel):
+            return False
         elif event.act == "send":
             return self.submit_from_editor()
         elif event.act.startswith("complete:") and event.id and event.id.startswith("dock.composer.commands."):
             name = event.act.removeprefix("complete:")
             if name in self.command_menu():
-                if name == "/resume":
+                if name in ("/resume", "/git"):
                     self.complete_command(name)
                     return self.submit()
                 self.complete_command(name)
@@ -714,6 +749,8 @@ class Chat:
             self.draft.text, self.draft.caret = self.undo.pop()
 
     def edit(self, event: tern.InputItem, surface: tern.Surface) -> bool:
+        if isinstance(self.picker, GitPanel) and not isinstance(event, tern.EditEvent):
+            return False
         if self.picker and isinstance(event, tern.EditEvent):
             if event.text:
                 self.picker.key(tern.Key("paste", event.text))
@@ -801,6 +838,8 @@ class Chat:
                 self.ready = self.stopping = False
                 self.offline = changed = True
             self.sync_tab_activity(terminal)
+            if isinstance(self.picker, GitPanel):
+                changed = self.picker.poll() or changed
             if changed or isinstance(event, (tern.Key, tern.ActionEvent, tern.EditEvent, tern.UndoEvent, tern.SendEvent,
                                              tern.SelectEvent, tern.ActivateEvent)):
                 surface.render(self.view())
