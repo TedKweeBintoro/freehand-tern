@@ -13,6 +13,11 @@ STYLE = '''
 [data-role="freehand.model"] [data-role="freehand.model-name"] { min-width: 0; }
 [data-role="freehand.model"] .sf-effort { flex-shrink: 0; }
 [data-role="freehand.bar"], [data-role="freehand.bar"] [data-composer-part="extras"] { min-width: 0; }
+/* Leave the folded bar to Tern's draft caption. */
+.sf-folded [data-role="freehand.bar"] > :is([data-role="freehand.model"], [data-role="freehand.action"]),
+.sf-folded [data-role="omp.editor"] > :is([data-role="freehand.commands"], [data-role="omp.composer.attachments"]) {
+    display: none;
+}
 @media (max-width: 600px) {
     [data-role="freehand.action"], [data-role="freehand.model"] { min-height: 44px; }
     [data-role="freehand.action"] { min-width: 44px; }
@@ -64,7 +69,7 @@ def model_chip(model: str, effort: str, label: str, enabled: bool, *, can_cycle_
 
 
 def compose(draft: str, cursor: int, *, model: tern.Node, images: dict[str, Image],
-            sendable: bool, busy: bool, stopping: bool, status: str,
+            sendable: bool, busy: bool, stopping: bool,
             queue: Iterable[tuple[str, str]] = (), queueable: bool = False,
             commands: tuple[str, ...] | list[str] = (), selected_command: int | None = None) -> tern.Node:
     if busy:
@@ -93,14 +98,13 @@ def compose(draft: str, cursor: int, *, model: tern.Node, images: dict[str, Imag
             *(ui.button(name, key=f"command-{i}", variant="primary" if i == selected else "quiet",
                         actions={"click": f"complete:{name}"})
               for i, name in enumerate(commands[page:page + 6], page)),
-            key="commands", gap="none",
+            key="commands", role="freehand.commands", gap="none",
         )
     return ui.col(
         ui.col(*(ui.text(f"{mode} · {label}", tone="muted", truncate="end", key=str(i))
                  for i, (mode, label) in enumerate(waiting[-5:])),
                ui.text("Up on an empty draft takes back the last follow-up", tone="muted", key="hint"),
                key="queue", gap="none") if waiting else None,
-        ui.row(ui.spinner(status, variant="starburst"), key="working", props={"chatPart": "working"}) if status else None,
         ui.col(menu, tray, ui.row(editor, key="line", role="omp.composer.line", align="start", gap="sm"),
                ui.row(model, ui.row(grow=1, key="spacer", props={"composerPart": "extras"}), queue_button, action,
                       key="bar", role="freehand.bar", align="center", gap="sm", props={"composerPart": "bar"}),

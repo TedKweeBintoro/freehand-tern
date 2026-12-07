@@ -181,6 +181,18 @@ class ChatTest(unittest.TestCase):
             self.send_key(b"\x1b[1;3" + key)
             self.assertEqual((self.chat.draft.text, self.chat.draft.caret), (message, caret))
 
+    def test_option_word_movement_accepts_arrow_and_legacy_terminal_keys(self):
+        for left, right in [(b"\x1b[1;3D", b"\x1b[1;3C"), (b"\x1bb", b"\x1bf")]:
+            with self.subTest(left=left):
+                self.chat.draft = Draft("one two", 7)
+                self.send_key(left)
+                self.assertEqual(self.chat.draft.caret, 4)
+                self.send_key(left)
+                self.assertEqual(self.chat.draft.caret, 0)
+                self.send_key(right)
+                self.assertEqual((self.chat.draft.text, self.chat.draft.caret), ("one two", 3))
+                self.assertFalse(self.chat.undo)
+
     def test_word_navigation_and_line_delete(self):
         draft = Draft("first\nαβ emoji 🚀", 13)
         draft.key(tern.Key("left", alt=True))

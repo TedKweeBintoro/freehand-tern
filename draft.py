@@ -56,6 +56,9 @@ class Draft:
     def key(self, key: tern.Key) -> None:
         at = self.caret
         name = key.name
+        # Some terminal keymaps send Meta-B/F for Option-Left/Right.
+        if key.alt and not (key.ctrl or key.meta or key.shift):
+            name = {"b": "left", "f": "right"}.get(name, name)
         if key.meta and name in ("up", "down"):
             self.caret = 0 if name == "up" else len(self.text)
         elif key.alt and not key.ctrl and name in ("up", "down"):

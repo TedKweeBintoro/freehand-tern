@@ -737,7 +737,7 @@ class Chat:
     def view(self) -> dict[str, tern.Node]:
         entries = [entry.node(expanded=self.tools_expanded) for entry in self.entries]
         if not entries:
-            entries.append(ui.text("Freehand runs shell commands with your permissions, without asking.",
+            entries.append(ui.text("Freehand is Microsoft’s open-source coding agent, licensed under the MIT License.",
                                    tone="muted", key="welcome", props={"chatPart": "note"}))
         if self.error:
             entries.append(ui.card(ui.text(self.error), head="Freehand", tone="error", key="error"))
@@ -746,13 +746,16 @@ class Chat:
         status = {"initialize": "Connecting", "session/new": "Connecting", "session/load": "Resuming",
                   "session/prompt": "Working", OPTIONS + "set_model": "Changing model"}.get(
                       self.pending[1], "") if self.pending else ""
+        if status or self.stopping:
+            entries.append(ui.row(ui.spinner("Stopping" if self.stopping else status, variant="starburst"),
+                                  key="working"))
         chip = model_chip(self.model, self.effort, self.effort_label, enabled=bool(self.model and self.can_send),
                           can_cycle_effort=self.can_cycle_effort, fast=self.fast_enabled)
         waiting = [*(self.queued.values()), *(self.submitting.values())]
         queue_labels = [("Queued" if item.mode == "queue" else "Steering", item.draft.split("\n", 1)[0] or "Image")
                         for item in waiting]
         dock = compose(self.draft.text, self.draft.cursor, model=chip, images=self.images, sendable=self.can_submit,
-                       busy=self.busy, stopping=self.stopping, status="Stopping" if self.stopping else status,
+                       busy=self.busy, stopping=self.stopping,
                        queue=queue_labels, queueable=self.follow_ups and self.can_submit,
                        commands=self.command_menu(), selected_command=self.menu_index)
         regions = {"main": ui.col(*entries, gap="none"), "dock": dock}
